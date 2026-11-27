@@ -1,0 +1,653 @@
+#!/usr/bin/env python3
+# -*- coding: utf-8 -*-
+
+"""
+PLATAFORMA DE STREAMING COM ARQUITETURA DISTRIBUÍDA — SIMULAÇÃO DIDÁTICA
+========================================================================
+
+VISÃO GERAL
+-----------
+Este programa demonstra, de forma simplificada, como uma plataforma de
+streaming pode sair de um modelo centralizado (um único servidor) e adotar
+uma arquitetura distribuída com várias instâncias de serviço.
+
+O objetivo NÃO é transmitir vídeos reais nem criar uma infraestrutura de
+produção. O programa simula requisições de usuários e permite observar,
+com números pequenos e controlados, alguns conceitos fundamentais:
+
+1. Escalabilidade horizontal:
+   em vez de aumentar indefinidamente um único servidor, adicionamos
+   instâncias de serviço para dividir o trabalho.
+
+2. Balanceamento de carga:
+   um balanceador distribui as requisições entre as instâncias disponíveis,
+   respeitando a capacidade de cada uma.
+
+3. Disponibilidade e tolerância a falhas:
+   quando uma instância fica indisponível, o sistema pode detectar a redução
+   de capacidade e iniciar outra instância para recompor o conjunto.
+
+4. Cache/CDN:
+   conteúdos populares podem ser atendidos por uma cópia em cache, reduzindo
+   a quantidade de acessos ao serviço de origem (origin).
+
+5. Segurança básica:
+   um gateway verifica tokens e aplica limite de requisições por usuário
+   (rate limiting). Isso ilustra o controle de acesso, mas NÃO substitui
+   autenticação real, criptografia, autorização robusta ou proteção de produção.
+
+CENÁRIO DE REFERÊNCIA
+---------------------
+Imagine uma empresa de streaming que cresceu rapidamente. No início, todos
+os pedidos eram atendidos por um único servidor. Em horários de pico, esse
+servidor não consegue processar todas as requisições. Além disso, se ele
+falhar, todo o serviço pode parar.
+
+A arquitetura simulada separa algumas responsabilidades:
+
+    Usuário
+       |
+       v
+    Gateway de segurança
+       |
+       v
+    Cache/CDN ---------> conteúdo já armazenado em cache
+       |
+       | cache miss
+       v
+    Balanceador de carga
+       |
+       +------> Instância 1
+       +------> Instância 2
+       +------> Instância 3
+                    |
+                    v
+             Serviço de origem
+                    |
+                    v
+             Armazenamento de vídeos
+
+COMO LER A SIMULAÇÃO
+--------------------
+- Uma "requisição" representa o pedido para iniciar/acessar um vídeo.
+- Cada instância consegue processar um número limitado de requisições
+  em uma janela de simulação.
+- O cache é representado por um conjunto de identificadores de vídeos.
+- O armazenamento é conceitual: não há arquivos de vídeo sendo lidos.
+- A falha de um nó é simulada alterando seu estado para indisponível.
+- O autoescalonamento adiciona instâncias até um limite configurado.
+- O indicador "taxa de sucesso" é a proporção de requisições concluídas
+  nesta simulação. Ele NÃO é uma medição de disponibilidade real por tempo.
+
+COMO EXECUTAR
+-------------
+1. Salve este arquivo como streaming_distribuido.py.
+2. Instale Python 3.10 ou superior.
+3. Abra o terminal na pasta do arquivo.
+4. Execute: python streaming_distribuido.py
+
+O programa utiliza apenas a biblioteca padrão do Python. Não é necessário
+instalar pacotes externos.
+
+ORGANIZAÇÃO DO CÓDIGO
+--------------------
+- Request: representa uma solicitação de um usuário.
+- SecurityGateway: valida o token e aplica rate limiting.
+- DistributedCache: identifica se o vídeo já está em cache.
+- ServiceInstance: representa uma instância de serviço com capacidade limitada.
+- LoadBalancer: distribui as requisições entre as instâncias saudáveis.
+- ServiceCluster: administra o conjunto de instâncias e o autoescalonamento.
+- StreamingPlatform: coordena segurança, cache, cluster e métricas.
+- main(): executa cinco cenários para comparar os comportamentos.
+
+IMPORTANTE
+----------
+Esta é uma abstração pedagógica. Sistemas reais de streaming também precisam
+de protocolos de rede, APIs, bancos de dados distribuídos, armazenamento de
+objetos, CDN geograficamente distribuída, criptografia TLS, gestão de chaves,
+DRM, observabilidade, redundância entre zonas/regiões, filas, testes de carga,
+políticas de consistência, recuperação de desastres e controles operacionais.
+Esses elementos são discutidos no material didático, mas não são implementados
+integralmente neste exemplo.
+"""
+
+from dataclasses import dataclass
+from math import ceil
+from typing import Dict, List, Tuple
+
+
+# ---------------------------------------------------------------------------
+# 1. MODELO DE DADOS: UMA REQUISIÇÃO DE STREAMING
+# ---------------------------------------------------------------------------
+
+@dataclass
+class Request:
+    """
+    Representa uma solicitação feita por um usuário.
+
+    user_id:
+        Identificador didático do usuário.
+    video_id:
+        Identificador do vídeo solicitado.
+    token:
+        Credencial simplificada enviada pelo usuário.
+
+    Em um sistema real, esses dados seriam recebidos por uma API usando HTTPS.
+    """
+    user_id: str
+    video_id: str
+    token: str
+
+
+# ---------------------------------------------------------------------------
+# 2. CAMADA DE SEGURANÇA: AUTENTICAÇÃO SIMPLIFICADA E RATE LIMITING
+# ---------------------------------------------------------------------------
+
+class SecurityGateway:
+    """
+    Atua como uma porta de entrada para a plataforma.
+
+    Primeiro verifica se o token corresponde ao usuário. Depois limita a
+    quantidade de requisições aceitas por usuário durante esta execução.
+
+    O limite é reiniciado quando um novo objeto SecurityGateway é criado.
+    Em produção, a contagem precisaria ser compartilhada entre instâncias,
+    normalmente com um mecanismo distribuído e janelas de tempo reais.
+    """
+
+    def __init__(self, valid_tokens: Dict[str, str], max_requests_per_user: int):
+        self.valid_tokens = valid_tokens
+        self.max_requests_per_user = max_requests_per_user
+
+    def filter_requests(
+        self, requests: List[Request]
+    ) -> Tuple[List[Request], int, int]:
+        """
+        Filtra as solicitações e devolve:
+        - lista de requisições autorizadas;
+        - quantidade de tokens inválidos;
+        - quantidade bloqueada por excesso de requisições.
+        """
+        authorized = []
+        invalid_token_count = 0
+        rate_limited_count = 0
+        requests_per_user: Dict[str, int] = {}
+
+        for request in requests:
+            expected_token = self.valid_tokens.get(request.user_id)
+
+            # Se o usuário não existe ou o token não corresponde, bloqueia.
+            if expected_token is None or request.token != expected_token:
+                invalid_token_count += 1
+                continue
+
+            # Conta quantas solicitações válidas o usuário já fez.
+            current_count = requests_per_user.get(request.user_id, 0)
+
+            # O limite reduz abusos e impede que um único usuário monopolize
+            # recursos. Aqui usamos um contador simples, sem relógio real.
+            if current_count >= self.max_requests_per_user:
+                rate_limited_count += 1
+                continue
+
+            requests_per_user[request.user_id] = current_count + 1
+            authorized.append(request)
+
+        return authorized, invalid_token_count, rate_limited_count
+
+
+# ---------------------------------------------------------------------------
+# 3. CACHE: REPRESENTAÇÃO SIMPLIFICADA DE UMA CDN
+# ---------------------------------------------------------------------------
+
+class DistributedCache:
+    """
+    Representa um cache de conteúdo.
+
+    Uma CDN real mantém cópias de arquivos em servidores distribuídos
+    geograficamente. Nesta simulação, guardamos apenas os IDs dos vídeos
+    que já estão disponíveis no cache.
+
+    - hit: o vídeo está no cache; não é necessário consultar a origem.
+    - miss: o vídeo não está no cache; a requisição precisa ir à origem.
+    """
+
+    def __init__(self, cached_video_ids=None):
+        self.cached_video_ids = set(cached_video_ids or [])
+
+    def contains(self, video_id: str) -> bool:
+        """Retorna True quando o vídeo já está no cache."""
+        return video_id in self.cached_video_ids
+
+    def add(self, video_id: str) -> None:
+        """Armazena o identificador após uma busca bem-sucedida na origem."""
+        self.cached_video_ids.add(video_id)
+
+
+# ---------------------------------------------------------------------------
+# 4. INSTÂNCIA DE SERVIÇO: UM NÓ COM CAPACIDADE LIMITADA
+# ---------------------------------------------------------------------------
+
+@dataclass
+class ServiceInstance:
+    """
+    Representa uma instância que processa requisições.
+
+    capacity:
+        Número máximo de requisições que a instância processa por rodada.
+    healthy:
+        Indica se a instância está disponível.
+    """
+    instance_id: str
+    capacity: int
+    healthy: bool = True
+
+
+# ---------------------------------------------------------------------------
+# 5. BALANCEADOR DE CARGA
+# ---------------------------------------------------------------------------
+
+class LoadBalancer:
+    """
+    Distribui as requisições entre instâncias saudáveis.
+
+    A estratégia utilizada é round-robin: cada nova solicitação tenta ser
+    encaminhada à próxima instância da lista. O balanceador também respeita
+    a capacidade máxima de cada instância nesta rodada.
+
+    Se todas as instâncias atingirem sua capacidade, as solicitações
+    restantes são devolvidas como não processadas.
+    """
+
+    def __init__(self):
+        self.next_instance_index = 0
+
+    def distribute(
+        self, requests: List[Request], instances: List[ServiceInstance]
+    ) -> Tuple[List[Request], List[Request], Dict[str, int]]:
+        healthy_instances = [instance for instance in instances if instance.healthy]
+
+        if not healthy_instances:
+            return [], list(requests), {}
+
+        processed = []
+        pending = []
+        usage = {instance.instance_id: 0 for instance in healthy_instances}
+
+        for request in requests:
+            assigned = False
+
+            # Tenta encontrar uma instância que ainda tenha capacidade.
+            for _ in range(len(healthy_instances)):
+                index = self.next_instance_index % len(healthy_instances)
+                instance = healthy_instances[index]
+                self.next_instance_index += 1
+
+                if usage[instance.instance_id] < instance.capacity:
+                    usage[instance.instance_id] += 1
+                    processed.append(request)
+                    assigned = True
+                    break
+
+            if not assigned:
+                pending.append(request)
+
+        return processed, pending, usage
+
+
+# ---------------------------------------------------------------------------
+# 6. CLUSTER E AUTOESCALONAMENTO
+# ---------------------------------------------------------------------------
+
+class ServiceCluster:
+    """
+    Administra várias instâncias de um mesmo serviço.
+
+    O cluster pode aumentar horizontalmente: em vez de tornar uma máquina
+    maior, adiciona novas instâncias ao conjunto.
+
+    O autoescalonamento desta demonstração é intencionalmente simples:
+    calcula quantas instâncias seriam necessárias para atender à demanda,
+    considerando a capacidade configurada de cada uma.
+    """
+
+    def __init__(
+        self,
+        initial_instances: int,
+        capacity_per_instance: int,
+        max_instances: int,
+    ):
+        self.capacity_per_instance = capacity_per_instance
+        self.max_instances = max_instances
+        self.instances: List[ServiceInstance] = [
+            ServiceInstance(
+                instance_id=f"node-{number}",
+                capacity=capacity_per_instance,
+            )
+            for number in range(1, initial_instances + 1)
+        ]
+        self.load_balancer = LoadBalancer()
+
+    def active_instances(self) -> List[ServiceInstance]:
+        """Retorna somente as instâncias que estão saudáveis."""
+        return [instance for instance in self.instances if instance.healthy]
+
+    def fail_instance(self, instance_id: str) -> bool:
+        """Simula a falha de um nó. Retorna True se o nó foi encontrado."""
+        for instance in self.instances:
+            if instance.instance_id == instance_id:
+                instance.healthy = False
+                return True
+        return False
+
+    def scale_for_demand(self, demand: int) -> int:
+        """
+        Adiciona instâncias quando a capacidade ativa é insuficiente.
+
+        Exemplo:
+        - demanda = 120 requisições;
+        - capacidade por instância = 40;
+        - instâncias desejadas = ceil(120 / 40) = 3.
+
+        O método não remove instâncias automaticamente. Em produção, a
+        redução de capacidade exige políticas de scale-in, períodos de
+        estabilização e proteção contra oscilações.
+        """
+        desired_instances = ceil(demand / self.capacity_per_instance) if demand else 0
+        desired_instances = min(desired_instances, self.max_instances)
+
+        active_count = len(self.active_instances())
+
+        while active_count < desired_instances and len(self.instances) < self.max_instances:
+            next_number = len(self.instances) + 1
+            new_instance = ServiceInstance(
+                instance_id=f"node-{next_number}",
+                capacity=self.capacity_per_instance,
+            )
+            self.instances.append(new_instance)
+            active_count += 1
+
+        return len(self.active_instances())
+
+    def process(self, requests: List[Request]):
+        """Encaminha as requisições ao balanceador e devolve os resultados."""
+        return self.load_balancer.distribute(requests, self.instances)
+
+
+# ---------------------------------------------------------------------------
+# 7. PLATAFORMA: INTEGRAÇÃO DOS COMPONENTES
+# ---------------------------------------------------------------------------
+
+class StreamingPlatform:
+    """
+    Coordena o fluxo principal de uma requisição.
+
+    Ordem simplificada:
+    1. recebe as requisições;
+    2. valida tokens e aplica rate limiting;
+    3. verifica o cache;
+    4. encaminha os cache misses ao cluster de origem;
+    5. registra métricas da rodada.
+    """
+
+    def __init__(
+        self,
+        gateway: SecurityGateway,
+        cache: DistributedCache,
+        cluster: ServiceCluster,
+    ):
+        self.gateway = gateway
+        self.cache = cache
+        self.cluster = cluster
+
+    def process_requests(self, requests: List[Request], autoscale: bool = True):
+        # Etapa 1: segurança.
+        authorized, invalid_tokens, rate_limited = (
+            self.gateway.filter_requests(requests)
+        )
+
+        # Etapa 2: cache. Os hits são atendidos sem sobrecarregar a origem.
+        cache_hits = []
+        cache_misses = []
+
+        for request in authorized:
+            if self.cache.contains(request.video_id):
+                cache_hits.append(request)
+            else:
+                cache_misses.append(request)
+
+        # Etapa 3: capacidade. O cluster cresce de acordo com os cache misses.
+        if autoscale:
+            active_after_scaling = self.cluster.scale_for_demand(len(cache_misses))
+        else:
+            active_after_scaling = len(self.cluster.active_instances())
+
+        # Etapa 4: balanceamento e processamento na origem.
+        origin_processed, origin_failed, distribution = self.cluster.process(
+            cache_misses
+        )
+
+        # Etapa 5: vídeos atendidos pela origem passam a constar no cache para
+        # futuras rodadas. Nesta rodada, requisições simultâneas para o mesmo
+        # vídeo ainda podem ser contabilizadas como misses.
+        for request in origin_processed:
+            self.cache.add(request.video_id)
+
+        successful = len(cache_hits) + len(origin_processed)
+        rejected = invalid_tokens + rate_limited + len(origin_failed)
+        total = len(requests)
+        success_rate = (successful / total * 100) if total else 0.0
+
+        return {
+            "received": total,
+            "authorized": len(authorized),
+            "invalid_tokens": invalid_tokens,
+            "rate_limited": rate_limited,
+            "cache_hits": len(cache_hits),
+            "cache_misses": len(cache_misses),
+            "origin_processed": len(origin_processed),
+            "origin_failed": len(origin_failed),
+            "successful": successful,
+            "failed_or_rejected": rejected,
+            "success_rate": success_rate,
+            "active_instances": active_after_scaling,
+            "distribution": distribution,
+        }
+
+
+# ---------------------------------------------------------------------------
+# 8. FUNÇÕES AUXILIARES PARA CRIAR DADOS DE TESTE
+# ---------------------------------------------------------------------------
+
+def create_valid_requests(quantity: int, prefix: str = "user"):
+    """
+    Cria usuários e tokens válidos para os cenários de desempenho.
+
+    Cada usuário faz uma única solicitação. Assim, o limite de requisições
+    por usuário não interfere nos testes de capacidade.
+    """
+    tokens = {}
+    requests = []
+
+    for number in range(1, quantity + 1):
+        user_id = f"{prefix}-{number:03d}"
+        token = f"token-{number:03d}"
+        tokens[user_id] = token
+        requests.append(
+            Request(
+                user_id=user_id,
+                video_id=f"video-{number:03d}",
+                token=token,
+            )
+        )
+
+    return requests, tokens
+
+
+def print_report(title: str, result: dict, cluster: ServiceCluster):
+    """Exibe as métricas de cada cenário de maneira padronizada."""
+    print("\n" + "=" * 72)
+    print(title)
+    print("=" * 72)
+    print(f"Requisições recebidas:          {result['received']}")
+    print(f"Requisições autorizadas:        {result['authorized']}")
+    print(f"Tokens inválidos:               {result['invalid_tokens']}")
+    print(f"Bloqueadas por rate limiting:   {result['rate_limited']}")
+    print(f"Cache hits:                     {result['cache_hits']}")
+    print(f"Cache misses:                   {result['cache_misses']}")
+    print(f"Processadas na origem:          {result['origin_processed']}")
+    print(f"Não processadas na origem:      {result['origin_failed']}")
+    print(f"Total concluído:                {result['successful']}")
+    print(f"Falhas/bloqueios:               {result['failed_or_rejected']}")
+    print(f"Taxa de sucesso da simulação:   {result['success_rate']:.1f}%")
+    print(f"Instâncias ativas:              {result['active_instances']}")
+
+    if result["distribution"]:
+        print("Distribuição por instância:")
+        for instance_id, quantity in result["distribution"].items():
+            print(f"  - {instance_id}: {quantity} requisições")
+
+    print("Instâncias cadastradas:")
+    for instance in cluster.instances:
+        status = "ATIVA" if instance.healthy else "INDISPONÍVEL"
+        print(f"  - {instance.instance_id}: {status}")
+
+
+# ---------------------------------------------------------------------------
+# 9. EXECUÇÃO DOS CENÁRIOS
+# ---------------------------------------------------------------------------
+
+def main():
+    print("\nSIMULAÇÃO DIDÁTICA — PLATAFORMA DE STREAMING DISTRIBUÍDA")
+    print("Cada requisição representa um pedido de acesso a um vídeo.")
+    print("Os números são ilustrativos e não representam um benchmark real.")
+
+    # CENÁRIO 1 --------------------------------------------------------------
+    # Um único servidor recebe 120 requisições, mas suporta somente 40.
+    requests, tokens = create_valid_requests(120, prefix="central")
+    central_gateway = SecurityGateway(tokens, max_requests_per_user=5)
+    central_cache = DistributedCache()  # Cache vazio: todos consultam a origem.
+    central_cluster = ServiceCluster(
+        initial_instances=1,
+        capacity_per_instance=40,
+        max_instances=1,
+    )
+    central_platform = StreamingPlatform(
+        central_gateway, central_cache, central_cluster
+    )
+    central_result = central_platform.process_requests(requests, autoscale=False)
+    print_report("CENÁRIO 1 — ARQUITETURA CENTRALIZADA", central_result, central_cluster)
+
+    # CENÁRIO 2 --------------------------------------------------------------
+    # Duas instâncias começam disponíveis. O sistema adiciona uma terceira
+    # para que a capacidade total acompanhe as 120 requisições.
+    requests, tokens = create_valid_requests(120, prefix="distributed")
+    distributed_gateway = SecurityGateway(tokens, max_requests_per_user=5)
+    distributed_cache = DistributedCache()
+    distributed_cluster = ServiceCluster(
+        initial_instances=2,
+        capacity_per_instance=40,
+        max_instances=4,
+    )
+    distributed_platform = StreamingPlatform(
+        distributed_gateway, distributed_cache, distributed_cluster
+    )
+    distributed_result = distributed_platform.process_requests(
+        requests, autoscale=True
+    )
+    print_report(
+        "CENÁRIO 2 — ESCALABILIDADE HORIZONTAL E BALANCEAMENTO",
+        distributed_result,
+        distributed_cluster,
+    )
+
+    # CENÁRIO 3 --------------------------------------------------------------
+    # Um dos três nós falha. O autoescalonamento percebe que há somente dois
+    # nós ativos e cria outro para recompor a capacidade necessária.
+    requests, tokens = create_valid_requests(120, prefix="failure")
+    failure_gateway = SecurityGateway(tokens, max_requests_per_user=5)
+    failure_cache = DistributedCache()
+    failure_cluster = ServiceCluster(
+        initial_instances=3,
+        capacity_per_instance=40,
+        max_instances=4,
+    )
+    failure_cluster.fail_instance("node-2")
+    failure_platform = StreamingPlatform(
+        failure_gateway, failure_cache, failure_cluster
+    )
+    failure_result = failure_platform.process_requests(requests, autoscale=True)
+    print_report(
+        "CENÁRIO 3 — FALHA DE NÓ E RECOMPOSIÇÃO DA CAPACIDADE",
+        failure_result,
+        failure_cluster,
+    )
+
+    # CENÁRIO 4 --------------------------------------------------------------
+    # O vídeo popular já está no cache. As 100 solicitações não precisam
+    # consultar o serviço de origem nesta rodada.
+    requests, tokens = create_valid_requests(100, prefix="cache")
+    for request in requests:
+        request.video_id = "video-popular"
+    cache_gateway = SecurityGateway(tokens, max_requests_per_user=5)
+    warm_cache = DistributedCache(cached_video_ids={"video-popular"})
+    cache_cluster = ServiceCluster(
+        initial_instances=2,
+        capacity_per_instance=40,
+        max_instances=4,
+    )
+    cache_platform = StreamingPlatform(cache_gateway, warm_cache, cache_cluster)
+    cache_result = cache_platform.process_requests(requests, autoscale=True)
+    print_report(
+        "CENÁRIO 4 — CACHE/CDN PARA CONTEÚDO POPULAR",
+        cache_result,
+        cache_cluster,
+    )
+
+    # CENÁRIO 5 --------------------------------------------------------------
+    # Demonstra dois controles: token válido e limite de duas solicitações
+    # por usuário. Ana envia três solicitações; a terceira é bloqueada.
+    security_requests = [
+        Request("ana", "video-001", "token-ana"),
+        Request("ana", "video-002", "token-ana"),
+        Request("ana", "video-003", "token-ana"),
+        Request("bruno", "video-004", "token-errado"),
+        Request("diego", "video-005", "token-diego"),
+        Request("carla", "video-006", "token-carla"),
+    ]
+    security_tokens = {
+        "ana": "token-ana",
+        "bruno": "token-bruno",
+        "diego": "token-diego",
+    }
+    security_gateway = SecurityGateway(
+        security_tokens, max_requests_per_user=2
+    )
+    security_cache = DistributedCache(
+        cached_video_ids={"video-001", "video-002", "video-005"}
+    )
+    security_cluster = ServiceCluster(
+        initial_instances=2,
+        capacity_per_instance=40,
+        max_instances=4,
+    )
+    security_platform = StreamingPlatform(
+        security_gateway, security_cache, security_cluster
+    )
+    security_result = security_platform.process_requests(
+        security_requests, autoscale=True
+    )
+    print_report(
+        "CENÁRIO 5 — SEGURANÇA: TOKEN E RATE LIMITING",
+        security_result,
+        security_cluster,
+    )
+
+    print("\n" + "=" * 72)
+    print("FIM DA SIMULAÇÃO")
+    print("Compare os cenários e observe como cada mecanismo atua.")
+    print("=" * 72)
+
+
+if __name__ == "__main__":
+    main()
